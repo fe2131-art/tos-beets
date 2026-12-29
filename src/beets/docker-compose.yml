@@ -1,0 +1,181 @@
+# ============================================================
+# Beets 2.15.0 for TOS 7 (#1127)
+# - Upstream: https://github.com/beetbox/beets
+#   (MIT, see upstream-LICENSE.txt; GitHub API says MIT, the
+#   LICENSE text at tag v2.15.0 settles it).
+#   Image definition: https://github.com/linuxserver/docker-beets
+#   (linuxserver rebuild, not upstream's own image; OCI label
+#   GPL-3.0-only covers the image definition, not the app).
+# - Image: linuxserver/beets:2.15.0 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   236,520,783 B
+#   sha256:7811f386752669de8e2f03ede7922156abba520d193802c7fe36328a7d152215,
+#   arm64 228,659,324 B
+#   sha256:aabb41c2cdbeda9eb756e9ea8bb2e39bb8a4ca162144ea9c6962bc54d0c9403e;
+#   manifest index sha256:5f276c6d1622ee0e07c2d232afc0ab28705ae949700b95ffa4b94ef80506da2a.
+#   The version tag 2.15.0 is pinned; latest is prohibited.
+#   The Dockerfile clones beetbox/beets and checks out
+#   v2.15.0 (ARG BEETS_VERSION=2.15.0, build_version
+#   2.15.0-ls367), so the image content matches upstream
+#   2.15.0. The pool file named 2.15.0 and the GitHub latest
+#   release is v2.15.0 (2026-12-06); no DRIFT.
+# - License: MIT per the upstream LICENSE at tag v2.15.0.
+#   The linuxserver image OCI label says GPL-3.0-only for
+#   the image definition; that is disclosed in the .lang,
+#   the Remarks and research/terramaster-apps-1127.md.
+# - Single container, one published port: WebUI on 8337 inside,
+#   19742 on the NAS. The web UI is read-only by default
+#   (DELETE/PATCH return 405) and has no login.
+# - Data: /config holds config.yaml, musiclibrary.blb
+#   (SQLite library), beet.log and beets.sh; /music holds the
+#   organised music library; /downloads holds unprocessed
+#   music. All three live under the app data folder.
+# - Non-root: the stock entrypoint is s6-overlay /init. The
+#   image officially supports a non-root user (README
+#   "Non-Root Operation"; LSIO_NON_ROOT_USER skips the lsiown
+#   chown and the s6-setuidgid abc), but s6 needs /run writable
+#   by the container user and the LSIO docs solve that with a
+#   tmpfs /run mount, which TOS compose support for is unproven
+#   (no tmpfs: precedent in src/). This package therefore
+#   uses an inline entrypoint that bypasses /init entirely and
+#   runs beet web directly (same bridge pattern as Deluge
+#   #1013, Sonarr and Bazarr #1011, boot-checked): CONFIG_DIR
+#   probe (D18 live-dir fallback) -> seed config.yaml and
+#   beets.sh from /defaults when missing -> exec
+#   /lsiopy/bin/beet web 0.0.0.0 8337. The app itself then
+#   runs as uid 1000. No capabilities are added, no
+#   privileged, no host network. The boot check tests the
+#   bridge (Phase A); the stock /init + LSIO_NON_ROOT_USER
+#   path is not used (same decision as Deluge #1013).
+# - Secrets (F10): no literal secret is baked into this file.
+#   There is no login by default and no API key: the web UI
+#   is unauthenticated and read-only, so there is no default
+#   credential to rotate. Do not expose the port beyond a
+#   trusted LAN.
+# - Ports (F8): only 8337 is published. No other port is
+#   needed (the web UI serves browsing, search and the API).
+# - External connections (C8, on import only, not telemetry):
+#   browsing the web UI contacts no external service. When
+#   music is imported, beets looks up track metadata at
+#   MusicBrainz, genre tags at Last.fm, acoustic fingerprints
+#   at AcoustID, and cover art at the Cover Art Archive,
+#   iTunes, Amazon and Last.fm. There is no telemetry and no
+#   update check.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: linuxserver/beets:2.15.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - LSIO_NON_ROOT_USER=1
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/music:/music
+      - /Volume1/DockerAppData/__APP_ID__/downloads:/downloads
+    ports:
+      - "19742:8337"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1127.md section 4, Option B).
+    # Runs as uid 1000. Replaces the stock s6 /init, which
+    # needs /run writable by the container user (LSIO docs
+    # solve that with a tmpfs /run mount; TOS support for
+    # tmpfs: is unproven, so the bypass avoids the question).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Beets 2.15.0 inline entrypoint.
+        # Mirrors the stock order (init-beets-config, then
+        # svc-beets) minus the root-only steps (lsiown chown,
+        # s6-setuidgid abc, s6-notifyoncheck readiness, which
+        # the compose healthcheck replaces).
+        # WRAPPER-BEGIN
+        set -eu
+        export TZ=UTC
+        export BEETS_WEB_HOST="$${BEETS_WEB_HOST:-0.0.0.0}"
+        export BEETS_WEB_PORT="$${BEETS_WEB_PORT:-8337}"
+        # CONFIG_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /config is not writable. On a normal
+        # install /config is used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          CONFIG_DIR=/config
+          MUSIC_DIR=/music
+        else
+          CONFIG_DIR=/tmp/beets-live
+          MUSIC_DIR="$$CONFIG_DIR/music"
+          mkdir -p "$$CONFIG_DIR"
+          echo "WARNING: /config is not writable (review-lab D18 pattern); using live dir $$CONFIG_DIR -- the library and settings will NOT persist across restarts"
+          # Take in readable existing files first, so an
+          # upgrade keeps its library and settings. cp -a
+          # copies the source dir mode too, so re-add write
+          # permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          for f in config.yaml musiclibrary.blb; do
+            if [ -r "/config/$$f" ] && [ ! -e "$$CONFIG_DIR/$$f" ]; then
+              cp -a "/config/$$f" "$$CONFIG_DIR/$$f"
+            fi
+          done
+          chmod -R u+w "$$CONFIG_DIR"
+          # The taken-in or seeded config.yaml holds absolute
+          # /config and /music paths; rewrite them to the live
+          # dir so the server can write its library, log and
+          # organised music there. Only these three lines are
+          # rewritten; anything else in the user's config is
+          # left alone.
+          if [ ! -f "$$CONFIG_DIR/config.yaml" ]; then
+            cp -a /defaults/config.yaml "$$CONFIG_DIR/config.yaml"
+          fi
+          sed -i -e "s|^library: .*|library: $$CONFIG_DIR/musiclibrary.blb|" -e "s|^directory: .*|directory: $$CONFIG_DIR/music|" -e "s|^    log: .*|    log: $$CONFIG_DIR/beet.log|" "$$CONFIG_DIR/config.yaml"
+          mkdir -p "$$CONFIG_DIR/music" 2>/dev/null || true
+        fi
+        export CONFIG_DIR
+        export BEETSDIR="$$CONFIG_DIR"
+        export HOME="$$CONFIG_DIR"
+        export LSIO_NON_ROOT_USER=1
+        # Seed the stock default config and the post-processing
+        # helper when they are missing (stock cp -n). Never
+        # touch an existing config.yaml (upgrades keep the
+        # user's own settings).
+        if [ ! -f "$$CONFIG_DIR/config.yaml" ]; then
+          cp -a /defaults/config.yaml "$$CONFIG_DIR/config.yaml"
+        fi
+        if [ ! -f "$$CONFIG_DIR/beets.sh" ]; then
+          cp -a /defaults/beets.sh "$$CONFIG_DIR/beets.sh"
+          chmod +x "$$CONFIG_DIR/beets.sh"
+        fi
+        # /music is an appdata mount; beets only writes there
+        # when music is imported, never at startup, so a
+        # failure to create it must not kill the boot.
+        mkdir -p "$$MUSIC_DIR" 2>/dev/null || true
+        # Positional host/port override the config file's web
+        # section, so the UI listens on 0.0.0.0:8337 even when
+        # the user's config has no web section (upstream
+        # default would be 127.0.0.1).
+        exec /lsiopy/bin/beet web "$$BEETS_WEB_HOST" "$$BEETS_WEB_PORT"
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the unauthenticated web UI root (200 HTML, no login
+    # needed; /stats needs no key either but / is the UI).
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8337/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19742
+    protocol: http
